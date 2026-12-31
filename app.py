@@ -7,19 +7,24 @@ leaving the original CREDIT_CARD_FRAUD_DETECTION.ipynb completely untouched.
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
-BUNDLE_PATH = MODELS_DIR / "fraud_model.joblib"
 METRICS_PATH = MODELS_DIR / "metrics.json"
 SAMPLE_PATH = MODELS_DIR / "sample_transactions.csv"
 
@@ -203,16 +208,70 @@ def style_plotly(fig: go.Figure, height: int = 360) -> go.Figure:
     return fig
 
 
-@st.cache_resource(show_spinner="Loading fraud detection models...")
+def build_models_from_sample(sample_df: pd.DataFrame, feature_names: list[str]) -> tuple[dict, dict]:
+    """Fit models in-memory on the deployed runtime to avoid sklearn pickle mismatches."""
+    X = sample_df[feature_names]
+    Y = sample_df["Class"].astype(int)
+    X_train, _, Y_train, _ = train_test_split(
+        X, Y, test_size=0.2, stratify=Y, random_state=2
+    )
+
+    models = {
+        "Scaled Logistic Regression": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(max_iter=1000, random_state=2)),
+            ]
+        ),
+        "Random Forest": RandomForestClassifier(
+            n_estimators=200, max_depth=14, min_samples_leaf=2, random_state=2, n_jobs=-1
+        ),
+        "Notebook Baseline (Raw LR)": LogisticRegression(max_iter=100, random_state=2),
+    }
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        for mdl in models.values():
+            mdl.fit(X_train, Y_train)
+
+    legit_sample = sample_df[sample_df["Class"] == 0]
+    fraud = sample_df[sample_df["Class"] == 1]
+    feature_stats = {}
+    for col in feature_names:
+        s_all = sample_df[col]
+        feature_stats[col] = {
+            "min": round(float(s_all.min()), 4),
+            "max": round(float(s_all.max()), 4),
+            "p05": round(float(s_all.quantile(0.05)), 4),
+            "p95": round(float(s_all.quantile(0.95)), 4),
+            "median": round(float(s_all.median()), 4),
+            "mean": round(float(s_all.mean()), 4),
+            "std": round(float(s_all.std()), 4),
+            "legit_mean": round(float(legit_sample[col].mean()), 4),
+            "fraud_mean": round(float(fraud[col].mean()), 4),
+        }
+
+    return models, feature_stats
+
+
+@st.cache_resource(show_spinner="Initializing fraud detection models...")
 def load_artifacts():
-    if not BUNDLE_PATH.exists() or not METRICS_PATH.exists() or not SAMPLE_PATH.exists():
+    if not METRICS_PATH.exists() or not SAMPLE_PATH.exists():
         st.error(
             "Model artifacts not found in `models/`. Run `python train_model.py` first to generate them."
         )
         st.stop()
-    bundle = joblib.load(BUNDLE_PATH)
     metrics = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
     sample_df = pd.read_csv(SAMPLE_PATH)
+    feature_names = metrics["feature_names"]
+    models, feature_stats = build_models_from_sample(sample_df, feature_names)
+    bundle = {
+        "models": models,
+        "feature_names": feature_names,
+        "default_model": metrics["default_model"],
+        "feature_stats": feature_stats,
+        "feature_importance": metrics["feature_importance"],
+    }
     return bundle, metrics, sample_df
 
 
